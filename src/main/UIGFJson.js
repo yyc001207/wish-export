@@ -81,27 +81,32 @@ const exportUIGF = async (uids) => {
   }
 }
 
-function parseData(data, dataMap) {
+async function parseData(data, dataMap) {
+  // UIGF accepts numeric UIDs, while game records use string keys.
+  if (typeof data.uid === 'number') data.uid = String(data.uid)
   const resultTemp = []
   const isNew = !dataMap.has(data.uid)
 
   let targetLang
   if (!isNew) targetLang = dataMap.get(data.uid).lang
   else targetLang = data.lang
-  if(!idJson[targetLang] && (!data.list[0].name || !data.list[0].item_type || !data.list[0].rank_type)) targetLang = config.lang
+  if (!idJson[targetLang] && (!targetLang || !data.list[0]?.name || !data.list[0]?.item_type)) targetLang = config.lang
 
-  let idTargetLangJson = idJson[targetLang]
+  const idTargetLangJson = idJson[targetLang]
+  // Rarity is the same in every language, even if the import has no local dictionary.
+  const rankMap = idTargetLangJson ?? idJson['zh-cn']
 
   data.list.forEach(recordEntry => {
+    const item = idTargetLangJson?.[recordEntry.item_id]
     resultTemp.push({
       gacha_id: recordEntry.gacha_id,
       gacha_type: recordEntry.gacha_type,
       item_id: recordEntry.item_id,
       count: recordEntry.count ?? "1",
       time: recordEntry.time,
-      name: idTargetLangJson?.[recordEntry.item_id].name ?? recordEntry.name,
-      item_type: idTargetLangJson?.[recordEntry.item_id].item_type ?? recordEntry.item_type,
-      rank_type: recordEntry.rank_type,
+      name: item?.name ?? recordEntry.name,
+      item_type: item?.item_type ?? recordEntry.item_type,
+      rank_type: recordEntry.rank_type ?? rankMap?.[recordEntry.item_id]?.rank_type,
       id: recordEntry.id
     })
   })
@@ -122,9 +127,9 @@ function parseData(data, dataMap) {
     temp = { result: mergedData, time: Date.now(), uid: dataMap.get(data.uid).uid, lang: targetLang, region_time_zone: dataMap.get(data.uid).region_time_zone, deleted: dataMap.get(data.uid).deleted }
   }
 
-  saveData(temp)
-  changeCurrent(data.uid)
+  await saveData(temp)
   dataMap.set(data.uid, temp)
+  await changeCurrent(data.uid)
 }
 
 const importUIGF = async () => {
@@ -144,11 +149,12 @@ const importUIGF = async () => {
         console.error('不支持此版本UIGF')
         return
       }
-      jsonData.hkrpg.forEach(uidData => {
-        parseData(uidData, dataMap)
-      })
+      // Each account writes the same config file when it becomes current.
+      for (const uidData of jsonData.hkrpg) {
+        await parseData(uidData, dataMap)
+      }
     } else if (jsonData?.info?.srgf_version) {
-      parseData({
+      await parseData({
         uid: jsonData.info.uid,
         lang: jsonData.info.lang,
         timezone: jsonData.info.region_time_zone,
