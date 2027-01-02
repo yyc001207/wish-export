@@ -44,6 +44,8 @@ const readData = async (force = false) => {
         data.typeMap = new Map(data.typeMap) || defaultTypeMap
         data.result = new Map(data.result)
         if (data.uid) {
+          // Older UIGF 4.1 imports may have stored a numeric UID.
+          data.uid = String(data.uid)
           dataMap.set(data.uid, data)
         }
       } catch (e) {
@@ -51,8 +53,9 @@ const readData = async (force = false) => {
       }
     }
   }
-  if ((!config.current && dataMap.size) || (config.current && dataMap.size && !dataMap.has(config.current))) {
-    await changeCurrent(dataMap.keys().next().value)
+  if (dataMap.size && !dataMap.has(config.current)) {
+    const current = String(config.current)
+    await changeCurrent(dataMap.has(current) ? current : dataMap.keys().next().value)
   }
 }
 
@@ -74,6 +77,15 @@ const compareList = (b, a) => {
 const mergeList = (a, b) => {
   if (!a || !a.length) return b || []
   if (!b || !b.length) return a
+  // A partial history can overlap anywhere, not just at the first fetched wish.
+  const hasOrderedIds = list => list.every((item, i) =>
+    typeof item[5] === 'string' && /^[1-9]\d*$/.test(item[5]) && (!i || BigInt(item[5]) > BigInt(list[i - 1][5])))
+  if (hasOrderedIds(a) && hasOrderedIds(b)) {
+    const byId = new Map(b.map(item => [item[5], item]))
+    for (const item of a) byId.set(item[5], item)
+    return [...byId.values()].sort((x, y) => Number(BigInt(x[5]) - BigInt(y[5])))
+  }
+
   const minA = new Date(a[0][0]).getTime()
   const idA = a[0][5]
   let pos = b.length
@@ -117,6 +129,38 @@ const mergeData = (local, origin) => {
   return origin.result
 }
 
+const cloudLogPaths = userPath => ['NativeSDK.log', 'MiHoYoSDK.log'].map(name =>
+  path.join(userPath, 'AppData/Local/miHoYo/GenshinImpactCloudGame/config/logs', name)
+)
+
+const readCloudUrl = async (userPath) => {
+  let readError
+  for (const logPath of cloudLogPaths(userPath)) {
+    let cacheText
+    try {
+      cacheText = await fs.readFile(logPath, 'utf8')
+    } catch (e) {
+      // Clients may have only one of the two log files.
+      if (e.code !== 'ENOENT') readError = e
+      continue
+    }
+
+    const urls = cacheText.match(/https:\/\/[^\s"'<>\\,)\]}]+/g) || []
+    for (let i = urls.length - 1; i >= 0; i--) {
+      const url = urls[i]
+      try {
+        const { searchParams } = new URL(fixAuthkey(url))
+        if (searchParams.get('auth_appid') === 'webview_gacha' &&
+            searchParams.get('authkey') &&
+            /^hk4e_\w+$/.test(searchParams.get('game_biz') || '')) {
+          return url
+        }
+      } catch (e) {}
+    }
+  }
+  if (readError) throw readError
+}
+
 const detectGameType = async (userPath) => {
   let list = []
   const lang = app.getLocale()
@@ -138,10 +182,13 @@ const detectGameType = async (userPath) => {
   } else if (lang !== 'zh-CN') {
     list.reverse()
   }
-  try {
-    await fs.access(path.join(userPath, '/AppData/Local/', 'miHoYo/GenshinImpactCloudGame/config/logs/MiHoYoSDK.log'), fs.constants.F_OK)
-    list.push('cloud')
-  } catch (e) {}
+  for (const logPath of cloudLogPaths(userPath)) {
+    try {
+      await fs.access(logPath, fs.constants.F_OK)
+      list.push('cloud')
+      break
+    } catch (e) {}
+  }
   return list
 }
 
@@ -162,11 +209,7 @@ const readLog = async () => {
     }
     const promises = gameNames.map(async name => {
       if (name === 'cloud') {
-        const cacheText = await fs.readFile(path.join(userPath, '/AppData/Local/', 'miHoYo/GenshinImpactCloudGame/config/logs/MiHoYoSDK.log'), 'utf8')
-        const urlMch = cacheText.match(/https.+?auth_appid=webview_gacha.+?authkey=.+?game_biz=hk4e_\w+/g)
-        if (urlMch) {
-          return urlMch[urlMch.length - 1]
-        }
+        return await readCloudUrl(userPath)
       } else {
         const logText = await fs.readFile(`${userPath}/AppData/LocalLow/miHoYo/${name}/output_log.txt`, 'utf8')
         const gamePathMch = logText.match(/\w:\/.+(GenshinImpact_Data|YuanShen_Data)/)
@@ -368,7 +411,8 @@ const tryRequest = async (url, retry = false) => {
 }
 
 const getUrl = async () => {
-  let url = await readLog()
+  const url = await readLog()
+  if (!url) return false
   await tryRequest(url)
   return url
 }
@@ -422,6 +466,7 @@ const fetchData = async (urlOverride) => {
   const data = { result, time: Date.now(), typeMap, uid: originUid, lang }
   const localData = dataMap.get(originUid)
   const mergedResult = mergeData(localData, data)
+  if (localData?.uigfItemIds) data.uigfItemIds = localData.uigfItemIds
   data.result = mergedResult
   dataMap.set(originUid, data)
   await changeCurrent(originUid)
