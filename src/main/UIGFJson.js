@@ -68,22 +68,23 @@ const itemIdDictFileName = 'item-id-dict.json'
 // acquire dictionary based on give language
 const fetchItemIdDict = async () => {
   // fetch item id dicts from api.uigf.org
-  let response = await fetch(`https://api.uigf.org/dict/genshin/all.json`)
-  let responseJson = await response.json()
+  const response = await fetch(`https://api.uigf.org/dict/genshin/all.json`)
   if (response.status === 200) { // successfully fetched all.json
+    const responseJson = await response.json()
     Object.entries(responseJson).forEach(([lang, dict]) => {
       itemIdDict.set(lang, new Map(Object.entries(dict).map(([name, id]) => [name, String(id)])))
     })
   } else { // all.json failed, attempting to fetch individual languages
-    console.error(`All dict fetch failed: HTTP ${response.status}: ` + (responseJson.detail || 'unknown error'))
+    console.error(`All dict fetch failed: HTTP ${response.status}`)
     for (const [_, lang] of uigfLangMap) {
-      response = await fetch(`https://api.uigf.org/dict/genshin/${lang}.json`)
-      const responseText = await response.text().catch((e) => console.error(e))
-      responseJson = JSON.parse(responseText)
-      if (response.status !== 200) {
-        console.error(`${lang} dict fetch failed: HTTP ${response.status}: ` + (responseJson.detail || 'unknown error'))
+      const langResponse = await fetch(`https://api.uigf.org/dict/genshin/${lang}.json`)
+      if (langResponse.status !== 200) {
+        console.error(`${lang} dict fetch failed: HTTP ${langResponse.status}`)
+        itemIdDictMd5.delete(lang)
         continue
       }
+      const responseText = await langResponse.text()
+      const responseJson = JSON.parse(responseText)
       itemIdDict.set(lang, new Map(Object.entries(responseJson).map(([name, id]) => [name, String(id)])))
       itemIdDictMd5.set(lang, md5(responseText))
     }
@@ -93,8 +94,8 @@ const fetchItemIdDict = async () => {
 // acquire dictionary based on give language
 const fetchItemIdDictMd5 = async (lang = 'all') => {
   const response = await fetch('https://api.uigf.org/md5/genshin')
+  if (response.status !== 200) throw new Error(`MD5 fetch failed: HTTP ${response.status}`)
   const responseJson = await response.json()
-  if (response.status !== 200) throw new Error(`MD5 fetch failed: HTTP ${response.status}: ` + (responseJson.detail || 'unknown error'))
   Object.entries(responseJson).forEach(([lang, hash]) => itemIdDictMd5.set(lang, hash))
 }
 
@@ -145,14 +146,18 @@ const saveLookupTable = async () => {
 
 // get item id
 const getItemId = async (lang, name) => {
+  await initLookupTable()
   // fetch item id from api.uigf.org if cannot find it from existing item id dictionary
   if (!itemIdDict.has(lang) || !itemIdDict.get(lang).has(name)) {
     const response = await fetch(`https://api.uigf.org/identify/genshin/${name}`)
-    const responseJson = await response.json()
-    if (response.status != 200) {
+    if (response.status !== 200) {
       throw new Error(`Couldn't find the item_id for the ${name}.`)
     }
-    itemIdDict.get(lang).set(name, responseJson.matched[0].item_id.toString())
+    const responseJson = await response.json()
+    const itemId = responseJson.matched[0].item_id.toString()
+    if (!lang) return itemId
+    if (!itemIdDict.has(lang)) itemIdDict.set(lang, new Map())
+    itemIdDict.get(lang).set(name, itemId)
   }
   return itemIdDict.get(lang).get(name)
 }
@@ -179,6 +184,30 @@ const fixUigfJson = (importData) => {
   }
 }
 
+const isValidId = id => typeof id === 'string' && /^[1-9]\d*$/.test(id)
+
+// Keep imported IDs with this account, never in the shared name dictionary.
+const rememberItemIds = (data, list) => {
+  const ids = {}
+  const seen = new Set()
+  for (const { id, name, item_id } of list) {
+    if (!isValidId(id)) continue
+    if (seen.has(id)) {
+      delete ids[id]
+    } else if (isValidId(item_id)) {
+      ids[id] = { name, item_id }
+    }
+    seen.add(id)
+  }
+  if (Object.keys(ids).length) data.uigfItemIds = ids
+}
+
+const getWishItemId = (data, lang, wish) => {
+  const saved = data.uigfItemIds?.[wish[5]]
+  if (isValidId(wish[5]) && saved?.name === wish[1] && isValidId(saved?.item_id)) return saved.item_id
+  return getItemId(lang, wish[1])
+}
+
 const generateUigf30Json = async () => {
   const { dataMap, current } = getData()
   const data = dataMap.get(current)
@@ -189,7 +218,7 @@ const generateUigf30Json = async () => {
   const result = {
     info: {
       uid: data.uid,
-      lang: data.lang,
+      lang: data.lang || undefined,
       export_time: formatDate(new Date()),
       export_timestamp: Math.round(Date.now() / 1000),
       export_app: 'genshin-wish-export',
@@ -209,7 +238,7 @@ const generateUigf30Json = async () => {
         timestamp: new Date(item[0]).getTime(),
         name: item[1],
         item_type: item[2],
-        item_id: await getItemId(uigfLang, item[1]),
+        item_id: await getWishItemId(data, uigfLang, item),
         rank_type: `${item[3]}`,
         id: shouldBeString(item[5]) || '',
         uigf_gacha_type: type
@@ -245,12 +274,13 @@ const generateUigf41Json = async (uigfAllAccounts=true) => {
     if (!uigfAllAccounts && uid != current) continue
     const uidMatch = uid.match(/^(?<prefix>\d{1,2})\d{8}$/) // match 1 or 2 digits followed by exactly 8 digits
     const uidPrefix = uidMatch.groups.prefix
-    const uigfLang = uigfLangMap.get(data.lang) || uigfLangMap.get(fixLocalMap.get(data.lang))
+    const lang = fixLocalMap.get(data.lang) || uigfRevLangMap.get(data.lang) || data.lang
+    const uigfLang = uigfLangMap.get(lang)
     const fakeId = fakeIdFn()
     const account = {
       uid: uid,
       timezone: ['6'].includes(uidPrefix) ? -5 : ['7'].includes(uidPrefix) ? 1 : 8, // 6(America): TZ=-5, 7(Europe): TZ=1, All others TZ=8
-      lang: uigfRevLangMap.get(data.lang) || data.lang, // ensure long-format for lang
+      lang: lang || undefined,
       list: []
     }
     for (const [gachaType, gachaList] of data.result) {
@@ -258,7 +288,7 @@ const generateUigf41Json = async (uigfAllAccounts=true) => {
         const gachaItem = {
           uigf_gacha_type: gachaType,
           gacha_type: shouldBeString(gacha[4]) || gachaType,
-          item_id: await getItemId(uigfLang, gacha[1]),
+          item_id: await getWishItemId(data, uigfLang, gacha),
           // count: null, // optional and not included in stored data
           time: gacha[0],
           timestamp: new Date(gacha[0]).getTime(), // Used to sort list for in-order fakeIds
@@ -281,9 +311,8 @@ const generateUigf41Json = async (uigfAllAccounts=true) => {
 }
 
 const start = async (uigfVersion, uigfAllAccounts=true) => {
-  await initLookupTable()
   const result = uigfVersion === "3.0" ? await generateUigf30Json() : await generateUigf41Json(uigfAllAccounts)
-  await saveLookupTable()
+  if (itemIdDict.size > 0) await saveLookupTable()
   const uid = uigfVersion === '3.0' ? result.info.uid : result.hk4e[0].uid
   const numAccounts = uigfVersion === '3.0' ? 1 : result.hk4e.length
   const uigfFileName = `UIGF_v${uigfVersion}` + (numAccounts > 1 ? '' : `_${uid}`) + `_${getTimeString()}.json`
@@ -309,53 +338,30 @@ const saveAndBackup = async (data) => {
   await changeCurrent(data.uid)
 }
 
-const importUgif30Json = async (importData) => {
-    const gachaData = {
-      result: new Map(),
-      time: Date.now(),
-      typeMap: getItemTypeNameMap(importData.info.lang),
-      uid: importData.info.uid,
-      lang: importData.info.lang
+// The UI language is only a fallback for banner labels. Keep the original
+// item language unknown when the file doesn't specify it.
+const prepareUigfAccount = ({ uid, lang = '', list }) => {
+  const typeMap = getItemTypeNameMap(lang || config.lang)
+  const result = new Map()
+  typeMap.forEach((_, key) => result.set(key, []))
+  list.sort((a, b) => Number(BigInt(a.id) - BigInt(b.id)))
+  for (const item of list) {
+    if (!item.name?.trim() || !item.item_type?.trim() || !['3', '4', '5'].includes(item.rank_type)) {
+      throw new Error('UIGF import requires a name, item type and rank (3, 4 or 5) for each wish.')
     }
-    gachaData.typeMap.forEach((_, k) => gachaData.result.set(k, []))
-    importData.list.sort((a, b) => parseInt(BigInt(a.id) - BigInt(b.id)))
-    for (const item of importData.list) {
-      gachaData.result.get(item.uigf_gacha_type).push([
-        item.time,
-        item.name,
-        item.item_type,
-        parseInt(item.rank_type),
-        item.gacha_type,
-        item.id 
-      ])
-    }
-    await saveAndBackup(gachaData)
-}
-
-const importUgif41Json = async (importData) => {
-  for (const accountData of importData.hk4e) {
-      const gachaData = {
-        result: new Map(),
-        time: Date.now(),
-        typeMap: getItemTypeNameMap(accountData.lang),
-        uid: accountData.uid,
-        lang: accountData.lang
-      }
-      gachaData.typeMap.forEach((_, k) => gachaData.result.set(k, []))
-      accountData.list.sort((itemA, itemB) => parseInt(BigInt(itemA.id) - BigInt(itemB.id)))
-      for (const item of accountData.list) {
-        const gachaItem = [
-          item.time,
-          item.name,
-          item.item_type,
-          parseInt(item.rank_type),
-          item.gacha_type,
-          item.id
-        ]
-        gachaData.result.get(item.uigf_gacha_type).push(gachaItem)
-      }
-      await saveAndBackup(gachaData)
+    result.get(item.uigf_gacha_type).push([
+      item.time,
+      item.name,
+      item.item_type,
+      Number(item.rank_type),
+      item.gacha_type,
+      item.id
+    ])
   }
+
+  const data = { uid: String(uid), lang, time: Date.now(), typeMap, result }
+  rememberItemIds(data, list)
+  return data
 }
 
 const importJson = async () => {
@@ -378,12 +384,22 @@ const importJson = async () => {
       // try to fix imported data when possible
       fixUigfJson(importData)
       // then validate imported data using schema
+      let accounts
       if (validateUigf30Json(importData)) {
-        await importUgif30Json(importData)
-      } else if (validateUigf41Json(importData)) {
-        await importUgif41Json(importData)
+        accounts = [{ ...importData.info, list: importData.list }]
+      } else if (validateUigf41Json(importData) && importData.hk4e) {
+        accounts = importData.hk4e
       } else {
         throw new Error(`JSON format error`)
+      }
+
+      // Check every account before replacing any local history.
+      const records = accounts.map(prepareUigfAccount)
+      if (new Set(records.map(record => record.uid)).size !== records.length) {
+        throw new Error('The UIGF file contains more than one entry for the same UID.')
+      }
+      for (const record of records) {
+        await saveAndBackup(record)
       }
     }
   } else {
